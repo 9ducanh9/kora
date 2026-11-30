@@ -69,8 +69,21 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
 }) => {
   const [prompt, setPrompt] = useState(source?.prompt ?? '');
   const [apiKey, setApiKey] = useState('');
-  const productionLocked = process.env.NODE_ENV === 'production';
-  const [mode, setMode] = useState<'deepseek' | 'mock'>(productionLocked ? 'mock' : 'deepseek');
+  const [productionLocked, setProductionLocked] = useState(process.env.NODE_ENV === 'production');
+  const [authState, setAuthState] = useState<{
+    checked: boolean;
+    authenticated: boolean;
+    mode: 'byok' | 'local' | 'disabled';
+  }>({
+    checked: false,
+    authenticated: false,
+    mode: process.env.NODE_ENV === 'production' ? 'disabled' : 'local'
+  });
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [mode, setMode] = useState<'deepseek' | 'mock'>(process.env.NODE_ENV === 'production' ? 'mock' : 'deepseek');
   const [isGenerating, setIsGenerating] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
@@ -89,7 +102,28 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
   useEffect(() => {
     if (!isOpen) {
       onInvalidateOperations();
+      return;
     }
+    let cancelled = false;
+    fetch('/api/auth/session', { cache: 'no-store' })
+      .then(res => (res.ok ? res.json() : null))
+      .then((data: { authenticated?: boolean; generationReady?: boolean; mode?: 'byok' | 'local' | 'disabled' } | null) => {
+        if (cancelled || !data) return;
+        const resolvedMode = data.mode ?? (data.generationReady ? 'local' : 'disabled');
+        const locked = !data.generationReady;
+        setProductionLocked(locked);
+        setAuthState({
+          checked: true,
+          authenticated: Boolean(data.authenticated),
+          mode: resolvedMode
+        });
+      })
+      .catch(() => {
+        // Keep fail-closed defaults when session endpoint is unreachable.
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, onInvalidateOperations]);
 
   useEffect(() => {
@@ -146,9 +180,16 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
       let parserMeta: { parserId: string; parserName: string; parserModel?: string };
 
       if (attemptMode === 'deepseek') {
+        const idempotencyKey =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `kora-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         const res = await fetch('/api/parse-architecture', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'Idempotency-Key': idempotencyKey
+          },
           body: JSON.stringify({ prompt: attemptPrompt, apiKey: attemptKey || undefined }),
           signal: controller.signal
         });
@@ -157,7 +198,16 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
         try {
           data = readParseResponse(rawResponse);
         } catch (error) {
-          if (res.status === 401 || (error instanceof ParserResponseError && error.code === 'MISSING_PROVIDER_KEY')) setShowKeyInput(true);
+          if (
+            res.status === 401 ||
+            (error instanceof ParserResponseError &&
+              (error.code === 'MISSING_PROVIDER_KEY' || error.code === 'MISSING_BYOK_KEY'))
+          ) {
+            setShowKeyInput(true);
+          }
+          if (res.status === 401 && authState.mode === 'byok') {
+            setAuthState(prev => ({ ...prev, authenticated: false }));
+          }
           throw error;
         }
         rawModel = data.model;
@@ -256,6 +306,43 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
     attempt.controller.abort('user-cancelled');
   };
 
+  const handleSignIn = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (authBusy || !authEmail.trim() || !authPassword) return;
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: authEmail.trim(), password: authPassword })
+      });
+      const data = (await res.json().catch(() => null)) as { success?: boolean; error?: string } | null;
+      if (!res.ok || !data?.success) {
+        setAuthError(data?.error || 'Sign-in failed.');
+        return;
+      }
+      setAuthPassword('');
+      setAuthState(prev => ({ ...prev, checked: true, authenticated: true }));
+    } catch {
+      setAuthError('Unable to reach sign-in service.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (authBusy) return;
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+      setAuthState(prev => ({ ...prev, checked: true, authenticated: false }));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
   return (
     <div className="kora-prompt-drawer">
       <div className="prompt-card">
@@ -329,6 +416,42 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
         </div>
 
         {productionLocked && <p role="status" className="prompt-generation-notice">Live AI generation is not enabled on this deployment. Use Quick Test with Acceptance Test, or import a diagram.</p>}
+
+        {!productionLocked && authState.mode === 'byok' && mode === 'deepseek' && (
+          <div className="api-key-input-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '6px', padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border-subtle)' }}>
+            {authState.authenticated ? (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
+                <span>Signed in (BYOK session active)</span>
+                <button type="button" className="sample-btn" onClick={handleSignOut} disabled={authBusy || isGenerating}>Sign out</button>
+              </div>
+            ) : (
+              <form onSubmit={handleSignIn} style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+                <input
+                  type="email"
+                  placeholder="Email"
+                  className="api-key-input"
+                  value={authEmail}
+                  onChange={e => setAuthEmail(e.target.value)}
+                  disabled={authBusy || isGenerating}
+                  required
+                />
+                <input
+                  type="password"
+                  placeholder="Password"
+                  className="api-key-input"
+                  value={authPassword}
+                  onChange={e => setAuthPassword(e.target.value)}
+                  disabled={authBusy || isGenerating}
+                  required
+                />
+                <button type="submit" className="sample-btn" disabled={authBusy || isGenerating}>
+                  {authBusy ? 'Signing in…' : 'Sign in'}
+                </button>
+                {authError && <span role="alert" style={{ fontSize: '11px', color: '#ef4444' }}>{authError}</span>}
+              </form>
+            )}
+          </div>
+        )}
 
         {source && (
           <details className="prompt-source-details">

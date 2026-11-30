@@ -34,6 +34,8 @@
     "test:workspace-experience": "tsx scripts/test-workspace-experience.ts",
     "test:diagram-export": "tsx scripts/test-diagram-export.ts",
     "test:server-guards": "node scripts/test-bounded-json-body.mjs",
+    "test:step7-security": "tsx scripts/test-step7-security.ts",
+    "test:step7-adapters": "tsx scripts/test-step7-adapters.ts",
     "typecheck": "tsc --noEmit",
     "test:ci": "node scripts/test-offline.cjs",
     "test:browser": "playwright test"

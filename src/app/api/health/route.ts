@@ -1,14 +1,16 @@
 import { NextResponse } from 'next/server';
-import { isPublicGenerationLocked } from '@/core/server/publicGenerationGate';
+import { resolveGenerationRuntime } from '@/core/server/productionRuntime';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
-  const productionLocked = isPublicGenerationLocked(process.env.NODE_ENV);
+  const isProd = process.env.NODE_ENV === 'production';
+  const { readiness } = resolveGenerationRuntime(process.env);
+
   return NextResponse.json(
     {
       status: 'ok',
-      generation: productionLocked ? 'disabled' : 'local'
+      generation: readiness.locked ? 'disabled' : isProd ? 'byok' : 'local'
     },
     {
       status: 200,
