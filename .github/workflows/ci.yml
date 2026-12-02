@@ -5,6 +5,38 @@ on:
 permissions:
   contents: read
 jobs:
+  generation-ledger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: kora-local-test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 3s --health-retries 15
+    env:
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGPASSWORD: kora-local-test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify ledger migrations on a disposable database
+        run: |
+          psql -X -v ON_ERROR_STOP=1 <<'SQL'
+          create role anon;
+          create role authenticated;
+          create role service_role bypassrls;
+          create schema auth;
+          create table auth.users(id uuid primary key);
+          alter default privileges in schema public grant execute on functions to anon, authenticated, service_role;
+          SQL
+          for migration in supabase/migrations/*.sql; do
+            psql -X -v ON_ERROR_STOP=1 -f "$migration"
+          done
+          psql -X -v ON_ERROR_STOP=1 -f supabase/tests/generation_ledger.sql
+
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20

@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { ArchitectureContext, ArchitectureParseError, ArchitectureParseResult, ArchitectureParser, ParserRequestOptions } from '../ai/parser.interface';
 import { readBoundedJsonBody } from './boundedJsonBody';
 import { evaluatePublicLaunchReadiness, GenerationRuntimeConfig, ProductionAdapterBindings } from './generationConfig';
-import { SafeTelemetryEvent, SanitizedGenerationSuccess, UsageMetrics } from './generationContracts';
+import { RateLimitReservation, SafeTelemetryEvent, UsageMetrics } from './generationContracts';
 import { verifyRequestOrigin } from './originGuard';
 
 const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
@@ -250,17 +250,9 @@ export async function handleParseArchitectureRequest(
 
     if (ledgerResult.kind === 'idempotent-replay') {
       const existing = ledgerResult.entry;
-      if (existing.status === 'SETTLED' && existing.replayPayload) {
-        emit('generation.replayed', 200, 'IDEMPOTENT_REPLAY', {
-          provider: existing.provider,
-          model: existing.returnedModel ?? existing.requestedModel,
-          usageSource: existing.usage.source
-        });
-        return {
-          status: 200,
-          headers: { ...baseHeaders, 'X-Idempotent-Replay': 'true' },
-          body: existing.replayPayload as unknown as Record<string, unknown>
-        };
+      if (existing.status === 'SETTLED') {
+        return reject(409, 'GENERATION_ALREADY_SETTLED',
+          'Quota was already recorded for this request. Its diagram is not stored on the server.');
       }
       if (existing.status === 'RESERVED') {
         return reject(
@@ -300,18 +292,18 @@ export async function handleParseArchitectureRequest(
   }
 
   // 9. Distributed rate & concurrency limit
-  const rateReservation = deps.adapters.rateLimiter
-    ? await deps.adapters.rateLimiter.reserve({
-        accountId,
-        nowMs: now(),
-        policy: deps.config.policy
-      })
-    : { allowed: true as const, release: () => undefined };
+  const ledgerKey = { accountId, idempotencyKey };
+  const releaseUnusedQuota = () => ledger?.release({ ...ledgerKey, nowMs: now() });
+  let rateReservation: RateLimitReservation | undefined;
+  try {
+    rateReservation = await deps.adapters.rateLimiter?.reserve({ accountId, nowMs: now(), policy: deps.config.policy });
+  } catch {
+    await releaseUnusedQuota();
+    return reject(503, 'RATE_LIMITER_UNAVAILABLE', 'Generation is temporarily unavailable. Please try again later.');
+  }
 
-  if (!rateReservation.allowed) {
-    if (ledger) {
-      await ledger.release({ accountId, idempotencyKey, nowMs: now() });
-    }
+  if (rateReservation && !rateReservation.allowed) {
+    await releaseUnusedQuota();
     return reject(
       429,
       rateReservation.reason === 'concurrency' ? 'CONCURRENT_GENERATION_LIMIT' : 'RATE_LIMIT_EXCEEDED',
@@ -327,126 +319,74 @@ export async function handleParseArchitectureRequest(
     deps.config.policy.providerTimeoutMs,
     deps.config.policy.routeDeadlineMs
   );
-  const parser = deps.createParser({ apiKey: effectiveApiKey });
-  const parserModel = parser.getModelName?.() ?? 'deepseek-chat';
+  let parserModel = 'deepseek-chat';
+  let requestSent = false;
+  let lastResponseStatus: number | undefined;
+  let providerDidWork = false;
   const context: ArchitectureContext = { scope: parsedRequest.data.scope };
   const parseOptions: ParserRequestOptions = {
     signal: request.signal,
-    timeoutMs: effectiveTimeoutMs
+    timeoutMs: effectiveTimeoutMs,
+    onRequestSent() {
+      requestSent = true;
+      lastResponseStatus = undefined;
+    },
+    onObservation({ httpStatus }) {
+      lastResponseStatus = httpStatus;
+      if (httpStatus !== undefined && httpStatus >= 200 && httpStatus < 300) providerDidWork = true;
+    }
   };
 
   try {
-    const parsed = await parser.parse(parsedRequest.data.prompt, context, parseOptions);
-    const usage = extractUsage(parsed);
-    const returnedModel = parsed.observation?.returnedModel ?? parsed.observation?.requestedModel ?? parserModel;
-    const payload: SanitizedGenerationSuccess = {
-      success: true,
-      model: parsed.model,
-      issues: parsed.issues,
-      review: parsed.review,
-      parser: {
-        id: parser.id,
-        name: parser.name,
-        model: returnedModel
+    let parsed: ArchitectureParseResult;
+    let parser: ReturnType<GenerationOrchestratorDeps['createParser']>;
+    try {
+      request.signal.throwIfAborted();
+      parser = deps.createParser({ apiKey: effectiveApiKey });
+      parserModel = parser.getModelName?.() ?? parserModel;
+      parsed = await parser.parse(parsedRequest.data.prompt, context, parseOptions);
+    } catch (error: unknown) {
+      const aborted = isAbortError(error) || request.signal.aborted;
+      const failure = error instanceof ArchitectureParseError ? error : undefined;
+      const status = aborted ? 499 : failure?.status ?? 502;
+      const code = aborted ? 'CLIENT_ABORTED' : failure?.code ?? 'PROVIDER_REQUEST_FAILED';
+      const message = aborted ? 'Generation request was cancelled before completion.'
+        : failure?.publicMessage ?? 'Không thể hoàn tất yêu cầu phân tích kiến trúc.';
+      const refused = status === 401 || status === 403 || status === 429;
+      const unused = !requestSent || (refused && !providerDidWork);
+      // One generation can make several upstream calls. A later refusal does not undo earlier work.
+      const completed = providerDidWork &&
+        (refused || (lastResponseStatus !== undefined && lastResponseStatus >= 200 && lastResponseStatus < 300));
+      let event: SafeTelemetryEvent['event'] = 'generation.failed';
+      if (unused) {
+        await releaseUnusedQuota();
+      } else if (completed || (!aborted && !refused && status < 500)) {
+        await ledger?.settle({ ...ledgerKey, returnedModel: parserModel, unitsSettled: 1, usage: { source: 'unavailable' }, nowMs: now() });
+      } else {
+        await ledger?.markUnknown({ ...ledgerKey, nowMs: now() });
+        event = 'generation.unknown';
       }
-    };
 
-    if (ledger) {
-      await ledger.settle({
-        accountId,
-        idempotencyKey,
-        returnedModel,
-        unitsSettled: 1,
-        usage,
-        replayPayload: payload,
-        nowMs: now()
-      });
+      emit(event, status, code, { provider: 'deepseek', model: parserModel });
+      return { status, headers: baseHeaders, body: { success: false, code, error: message, issues: failure?.issues } };
     }
 
-    emit('generation.succeeded', 200, 'OK', {
-      provider: 'deepseek',
-      model: returnedModel,
-      usageSource: usage.source
-    });
-
+    const usage = extractUsage(parsed);
+    const returnedModel = parsed.observation?.returnedModel ?? parsed.observation?.requestedModel ?? parserModel;
+    await ledger?.settle({ ...ledgerKey, returnedModel, unitsSettled: 1, usage, nowMs: now() });
+    emit('generation.succeeded', 200, 'OK', { provider: 'deepseek', model: returnedModel, usageSource: usage.source });
     return {
       status: 200,
       headers: baseHeaders,
-      body: payload as unknown as Record<string, unknown>
-    };
-  } catch (error: unknown) {
-    if (isAbortError(error) || request.signal?.aborted) {
-      if (ledger) {
-        await ledger.markUnknown({ accountId, idempotencyKey, nowMs: now() });
-      }
-      emit('generation.unknown', 499, 'CLIENT_ABORTED', { provider: 'deepseek', model: parserModel });
-      return {
-        status: 499,
-        headers: baseHeaders,
-        body: {
-          success: false,
-          code: 'CLIENT_ABORTED',
-          error: 'Generation request was cancelled before completion.'
-        }
-      };
-    }
-
-    if (error instanceof ArchitectureParseError) {
-      const isTimeout = error.code === 'PROVIDER_TIMEOUT' || error.status === 504;
-      const isUncertainUpstream = isTimeout || error.status >= 500;
-      const isPreBillingAuthOrRateReject = error.status === 401 || error.status === 403 || error.status === 429;
-
-      if (ledger) {
-        if (isUncertainUpstream) {
-          await ledger.markUnknown({ accountId, idempotencyKey, nowMs: now() });
-        } else if (isPreBillingAuthOrRateReject) {
-          await ledger.release({ accountId, idempotencyKey, nowMs: now() });
-        } else {
-          // Provider responded and performed work (e.g., 422 semantic validation failure)
-          await ledger.settle({
-            accountId,
-            idempotencyKey,
-            returnedModel: parserModel,
-            unitsSettled: 1,
-            usage: { source: 'unavailable' },
-            nowMs: now()
-          });
-        }
-      }
-
-      emit(
-        isUncertainUpstream ? 'generation.unknown' : 'generation.failed',
-        error.status,
-        error.code,
-        { provider: 'deepseek', model: parserModel }
-      );
-      return {
-        status: error.status,
-        headers: baseHeaders,
-        body: {
-          success: false,
-          code: error.code,
-          error: error.publicMessage,
-          issues: error.issues
-        }
-      };
-    }
-
-    // Unexpected network/provider exception: mark UNKNOWN conservatively and sanitize output.
-    if (ledger) {
-      await ledger.markUnknown({ accountId, idempotencyKey, nowMs: now() });
-    }
-    emit('generation.unknown', 502, 'PROVIDER_REQUEST_FAILED', { provider: 'deepseek', model: parserModel });
-    return {
-      status: 502,
-      headers: baseHeaders,
       body: {
-        success: false,
-        code: 'PROVIDER_REQUEST_FAILED',
-        error: 'Không thể hoàn tất yêu cầu phân tích kiến trúc.'
+        success: true,
+        model: parsed.model,
+        issues: parsed.issues,
+        review: parsed.review,
+        parser: { id: parser.id, name: parser.name, model: returnedModel }
       }
     };
   } finally {
-    await rateReservation.release();
+    await rateReservation?.release();
   }
 }

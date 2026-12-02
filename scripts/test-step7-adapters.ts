@@ -176,6 +176,10 @@ async function testSupabasePostgresAdapters() {
     }
 
     if (url.endsWith('/rest/v1/rpc/kora_settle_generation')) {
+      assert.deepEqual(Object.keys(JSON.parse(String(init?.body))).sort(), [
+        'p_account_id', 'p_completion_tokens', 'p_idempotency_key', 'p_prompt_tokens',
+        'p_returned_model', 'p_total_tokens', 'p_units_settled', 'p_usage_source'
+      ]);
       return new Response(
         JSON.stringify({
           account_id: '11111111-1111-1111-1111-111111111111',
@@ -407,8 +411,12 @@ async function testUpstashRateLimiterAndEndToEndIsolation() {
           getModelName: () => 'deepseek-chat',
           async parse() {
             return {
-              model: SAMPLE_MODEL,
+              model: { ...SAMPLE_MODEL, title: 'Private topology marker' },
               issues: [],
+              review: {
+                version: '1.0', generationAttempts: 1,
+                requirements: { entities: [], flows: [], placements: [], exclusions: [], notes: [{ text: 'Private review marker', evidence: secretPrompt }] }
+              },
               observation: {
                 requestedModel: 'deepseek-chat',
                 returnedModel: 'deepseek-chat',
@@ -426,6 +434,8 @@ async function testUpstashRateLimiterAndEndToEndIsolation() {
   const joinedPayloads = networkPayloads.join('\n') + redisBodies.join('\n');
   assert.ok(!joinedPayloads.includes(secretKey), 'BYOK key must never be sent to Supabase or Upstash');
   assert.ok(!joinedPayloads.includes(secretPrompt), 'Prompt must never be sent to Supabase or Upstash');
+  assert.ok(!joinedPayloads.includes('Private topology marker'));
+  assert.ok(!joinedPayloads.includes('Private review marker'));
 }
 
 async function main() {

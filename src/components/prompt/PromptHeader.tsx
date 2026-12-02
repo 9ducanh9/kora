@@ -6,7 +6,6 @@ import './prompt.css';
 import { DiagramDocument, DiagramSource } from '@/core/diagram/types';
 import { cancelActiveInteractions } from '@/core/editor/interactionSettlement';
 import { executeArchitecturePipeline, PipelineValidationError } from '@/core/pipeline/generationPipeline';
-import { MockArchitectureParser } from '../../../tests/fixtures/mock.parser';
 import { ValidationIssue } from '@/core/validation/issues';
 import { ParserResponseError, readParseResponse } from '@/core/ai/parseResponse';
 import type { SemanticGenerationReview } from '@/core/ai/semantics/requirements';
@@ -27,17 +26,15 @@ interface PromptHeaderProps {
   onClose?: () => void;
 }
 
-const SAMPLE_PROMPTS = [
-  {
-    name: 'Acceptance Test (Sec 22)',
-    text: `Draw this AWS architecture:
+const SAMPLE_DIAGRAM_PROMPT = `Draw this AWS architecture:
 Users access CloudFront over HTTPS.
 CloudFront routes /assets/* to a private S3 bucket.
 CloudFront routes /api/* to an Application Load Balancer.
 The ALB forwards traffic to ECS Fargate.
 ECS runs inside a private subnet in a VPC.
-ECS stores application state in DynamoDB.`
-  },
+ECS stores application state in DynamoDB.`;
+
+const SAMPLE_PROMPTS = [
   {
     name: 'LiveCap · current + feedback',
     text: LIVECAP_CURRENT_PROMPT
@@ -83,13 +80,13 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
   const [authPassword, setAuthPassword] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
-  const [mode, setMode] = useState<'deepseek' | 'mock'>(process.env.NODE_ENV === 'production' ? 'mock' : 'deepseek');
   const [isGenerating, setIsGenerating] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const [errorDetails, setErrorDetails] = useState<{ code?: string; issues: ValidationIssue[] }>({ issues: [] });
   const [showKeyInput, setShowKeyInput] = useState(false);
   const requestSequence = useRef(0);
+  const lastAttemptRef = useRef({ prompt: '', mode: 'deepseek' as 'deepseek' | 'mock' });
   const activeAttemptRef = useRef<{ requestId: number; ticket: OperationTicket; controller: AbortController; reason?: 'user' | 'timeout' | 'invalidated' | 'superseded' } | null>(null);
 
   useEffect(() => {
@@ -139,23 +136,19 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
   const reviewedRequirements = source?.semanticReview?.requirements;
   if (!isOpen) return null;
 
-  const handleGenerate = async () => {
-    if (productionLocked && mode === 'deepseek') {
-      setErrorMessage('Live AI generation is only available in local development. Use Quick Test or import a diagram.');
+  const generateArchitecture = async (attemptPrompt: string, attemptMode: 'deepseek' | 'mock') => {
+    if (isGenerating) return;
+    if (productionLocked && attemptMode === 'deepseek') {
+      setErrorMessage('AI generation is not enabled on this deployment. Open the sample diagram or import a diagram.');
       return;
     }
-    if (!prompt.trim()) return;
+    if (!attemptPrompt.trim()) return;
     setErrorDetails({ issues: [] });
-    if (mode === 'mock' && prompt !== SAMPLE_PROMPTS[0].text) {
-      setErrorMessage('Quick Test only runs the fixed acceptance example. Choose “Acceptance Test (Sec 22)” first.');
-      return;
-    }
 
     cancelActiveInteractions();
     const requestId = ++requestSequence.current;
     const ticket = onBeginOperation();
-    const attemptPrompt = prompt;
-    const attemptMode = mode;
+    lastAttemptRef.current = { prompt: attemptPrompt, mode: attemptMode };
     const attemptKey = apiKey.trim();
     const controller = new AbortController();
     const attempt = { requestId, ticket, controller, reason: undefined as 'user' | 'timeout' | 'invalidated' | 'superseded' | undefined };
@@ -170,7 +163,7 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
     }, 120_000);
     setIsGenerating(true);
     setErrorMessage('');
-    setStatusMessage(attemptMode === 'deepseek' ? 'Extracting requirements, drawing and checking flows…' : 'Running the fixed Quick Test fixture…');
+    setStatusMessage(attemptMode === 'deepseek' ? 'Extracting requirements, drawing and checking flows…' : 'Opening the sample diagram…');
     let accepted = false;
 
     try {
@@ -198,14 +191,12 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
         try {
           data = readParseResponse(rawResponse);
         } catch (error) {
-          if (
-            res.status === 401 ||
-            (error instanceof ParserResponseError &&
-              (error.code === 'MISSING_PROVIDER_KEY' || error.code === 'MISSING_BYOK_KEY'))
-          ) {
+          const code = error instanceof ParserResponseError ? error.code : undefined;
+          const providerDeniedKey = code === 'PROVIDER_REQUEST_FAILED' && (res.status === 401 || res.status === 403);
+          if (providerDeniedKey || code === 'MISSING_PROVIDER_KEY' || code === 'MISSING_BYOK_KEY') {
             setShowKeyInput(true);
           }
-          if (res.status === 401 && authState.mode === 'byok') {
+          if (authState.mode === 'byok' && (code === 'AUTH_REQUIRED' || code === 'SESSION_EXPIRED' || code === 'SESSION_REVOKED')) {
             setAuthState(prev => ({ ...prev, authenticated: false }));
           }
           throw error;
@@ -219,7 +210,8 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
           parserModel: data.parser?.model
         };
       } else {
-        setStatusMessage('Running the fixed Quick Test fixture…');
+        const { MockArchitectureParser } = await import('../../../tests/fixtures/mock.parser');
+        if (controller.signal.aborted) throw new DOMException('Sample loading was cancelled.', 'AbortError');
         const mock = new MockArchitectureParser();
         const parsed = await mock.parse(attemptPrompt);
         rawModel = parsed.model;
@@ -299,6 +291,9 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
     }
   };
 
+  const handleGenerate = () => generateArchitecture(prompt, 'deepseek');
+  const handleOpenSample = () => generateArchitecture(SAMPLE_DIAGRAM_PROMPT, 'mock');
+
   const handleCancelGeneration = () => {
     const attempt = activeAttemptRef.current;
     if (!attempt) return;
@@ -355,28 +350,7 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <div className="prompt-mode-toggle">
-              <button
-                type="button"
-                className={`mode-btn ${mode === 'mock' ? 'is-active' : ''}`}
-                onClick={() => setMode('mock')}
-                disabled={isGenerating}
-                title="Deterministic offline test fixture"
-              >
-                Quick Test
-              </button>
-              <button
-                type="button"
-                className={`mode-btn ${mode === 'deepseek' ? 'is-active' : ''}`}
-                onClick={() => setMode('deepseek')}
-                disabled={isGenerating || productionLocked}
-                title={productionLocked ? 'Live AI generation is only available in local development' : 'Real DeepSeek V3 Structured Output'}
-              >
-                DeepSeek (V3)
-              </button>
-            </div>
-
-            {mode === 'deepseek' && (
+            {!productionLocked && (
               <button
                 type="button"
                 className={`sample-btn ${apiKey ? 'is-active' : ''}`}
@@ -415,9 +389,9 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
           </div>
         </div>
 
-        {productionLocked && <p role="status" className="prompt-generation-notice">Live AI generation is not enabled on this deployment. Use Quick Test with Acceptance Test, or import a diagram.</p>}
+        {productionLocked && <p role="status" className="prompt-generation-notice">AI generation is not enabled on this deployment. Open the sample diagram below or import a diagram.</p>}
 
-        {!productionLocked && authState.mode === 'byok' && mode === 'deepseek' && (
+        {!productionLocked && authState.mode === 'byok' && (
           <div className="api-key-input-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '6px', padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border-subtle)' }}>
             {authState.authenticated ? (
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
@@ -493,7 +467,7 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
         )}
 
         {/* API Key Drawer (Optional) */}
-        {mode === 'deepseek' && showKeyInput && (
+        {!productionLocked && showKeyInput && (
           <div
             className="api-key-input-row"
             style={{
@@ -545,7 +519,7 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
         )}
 
         {/* Textarea Input */}
-        {mode === 'deepseek' && <p className="prompt-generation-cost">Tự đối chiếu yêu cầu và sửa tối đa một lần · tối đa 3 lượt AI cho mỗi lần Generate.</p>}
+        {!productionLocked && <p className="prompt-generation-cost">DeepSeek · Tự đối chiếu yêu cầu và sửa tối đa một lần · tối đa 3 lượt AI cho mỗi lần Generate.</p>}
         <div className="prompt-input-area">
           <textarea
             className="prompt-textarea"
@@ -559,29 +533,37 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
         {/* Actions Bar */}
         <div className="prompt-actions-bar">
           <div className="sample-prompts-group">
-            <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Examples:</span>
+            <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>AI prompt examples:</span>
             {SAMPLE_PROMPTS.map((sample) => (
               <button
                 key={sample.name}
                 type="button"
                 className="sample-btn"
                 onClick={() => setPrompt(sample.text)}
-                disabled={isGenerating}
+                disabled={isGenerating || productionLocked}
               >
                 {sample.name}
               </button>
             ))}
           </div>
 
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div className="prompt-generation-actions">
             {isGenerating && <button type="button" className="sample-btn" onClick={handleCancelGeneration}>Cancel generation</button>}
             <button
               type="button"
               className="generate-btn"
+              onClick={handleOpenSample}
+              disabled={isGenerating}
+            >
+              Open sample diagram
+            </button>
+            <button
+              type="button"
+              className="sample-btn"
               onClick={handleGenerate}
               onPointerDown={cancelActiveInteractions}
               onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') cancelActiveInteractions(); }}
-              disabled={isGenerating || !prompt.trim()}
+              disabled={isGenerating || productionLocked || !prompt.trim()}
             >
               <Sparkles size={14} />
               {isGenerating ? 'Generating...' : 'Generate Architecture'}
@@ -617,10 +599,10 @@ export const PromptHeader: React.FC<PromptHeaderProps> = ({
                 {errorDetails.issues.length > 30 && <span>Hiển thị 30/{errorDetails.issues.length} lỗi.</span>}
               </details>
             )}
-            {!isGenerating && prompt.trim() && <button type="button" className="sample-btn" onClick={handleGenerate}>Retry generation</button>}
+            {!isGenerating && <button type="button" className="sample-btn" onClick={() => generateArchitecture(lastAttemptRef.current.prompt, lastAttemptRef.current.mode)}>Try again</button>}
             {errorMessage.toLowerCase().includes('api key') && (
               <div style={{ marginTop: '8px', fontSize: '12px', lineHeight: 1.4, opacity: 0.95 }}>
-                Open API key settings above, or choose Quick Test to run the fixed offline fixture.
+                Open API key settings above, or open the sample diagram.
               </div>
             )}
           </div>

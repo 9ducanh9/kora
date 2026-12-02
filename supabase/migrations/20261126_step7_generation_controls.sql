@@ -2,6 +2,8 @@
 -- Safe to run on Supabase Postgres. Tables have RLS enabled with no public/anon
 -- policies; only server-side service_role calls access them via API routes.
 
+begin;
+
 create table if not exists public.kora_entitlements (
   account_id uuid primary key references auth.users(id) on delete cascade,
   plan_id text not null default 'free-byok',
@@ -223,3 +225,22 @@ begin
   return case when v_row.account_id is null then null else to_jsonb(v_row) end;
 end;
 $$;
+
+revoke all privileges on public.kora_entitlements, public.kora_usage_ledger from public, anon, authenticated;
+grant select on public.kora_entitlements, public.kora_usage_ledger to service_role;
+
+revoke execute on function
+  public.kora_reserve_generation(uuid, text, text, text, text, integer, integer, integer),
+  public.kora_settle_generation(uuid, text, text, integer, text, integer, integer, integer, jsonb),
+  public.kora_release_generation(uuid, text),
+  public.kora_mark_unknown_generation(uuid, text)
+from public, anon, authenticated;
+
+grant execute on function
+  public.kora_reserve_generation(uuid, text, text, text, text, integer, integer, integer),
+  public.kora_settle_generation(uuid, text, text, integer, text, integer, integer, integer, jsonb),
+  public.kora_release_generation(uuid, text),
+  public.kora_mark_unknown_generation(uuid, text)
+to service_role;
+
+commit;

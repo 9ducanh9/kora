@@ -4,7 +4,6 @@ import {
   EntitlementService,
   LedgerReserveResult,
   LedgerStatus,
-  SanitizedGenerationSuccess,
   UsageLedger,
   UsageLedgerEntry,
   UsageMetrics
@@ -33,7 +32,6 @@ interface RawLedgerRow {
   prompt_tokens?: number | null;
   completion_tokens?: number | null;
   total_tokens?: number | null;
-  replay_payload?: SanitizedGenerationSuccess | null;
   created_at: string;
   updated_at: string;
 }
@@ -60,8 +58,7 @@ function mapLedgerRow(row: RawLedgerRow): UsageLedgerEntry {
     unitsSettled: row.units_settled,
     usage,
     createdAtMs: Date.parse(row.created_at) || 0,
-    updatedAtMs: Date.parse(row.updated_at) || 0,
-    ...(row.replay_payload ? { replayPayload: row.replay_payload } : {})
+    updatedAtMs: Date.parse(row.updated_at) || 0
   };
 }
 
@@ -217,7 +214,6 @@ export class SupabaseUsageLedgerAdapter implements UsageLedger {
     returnedModel?: string;
     unitsSettled: number;
     usage: UsageMetrics;
-    replayPayload?: SanitizedGenerationSuccess;
     nowMs: number;
   }): Promise<UsageLedgerEntry | null> {
     const row = await this.rpc<RawLedgerRow | null>('kora_settle_generation', {
@@ -228,8 +224,7 @@ export class SupabaseUsageLedgerAdapter implements UsageLedger {
       p_usage_source: input.usage.source,
       p_prompt_tokens: input.usage.promptTokens ?? null,
       p_completion_tokens: input.usage.completionTokens ?? null,
-      p_total_tokens: input.usage.totalTokens ?? null,
-      p_replay_payload: input.replayPayload ?? null
+      p_total_tokens: input.usage.totalTokens ?? null
     });
     return row ? mapLedgerRow(row) : null;
   }

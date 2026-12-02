@@ -102,6 +102,8 @@ Các giá trị numeric cuối cùng phải được owner phê duyệt trong c�
 ## 7. Usage ledger và billing
 
 - Ledger ghi `accountId`, request/idempotency ID, provider, requested/returned model, thời điểm, trạng thái reservation/settlement, token usage nếu provider trả về, đơn vị quota đã tính và correlation ID. Không ghi prompt, diagram, API key hoặc raw provider body.
+- Kết quả sơ đồ chỉ nằm trong phản hồi đầu tiên. Gửi lại cùng key đã quyết toán trả HTTP 409 với mã `GENERATION_ALREADY_SETTLED`. Hệ thống giữ nguyên quota và số lần gọi AI.
+- Khi nâng cấp từ migration 20261126, tạm dừng generation, chờ các request đang chạy kết thúc, áp dụng migration 20261202 rồi triển khai adapter tương ứng trước khi mở lại. Migration loại bỏ cột `replay_payload` cùng dữ liệu trong cột ở database đang chạy. Bản sao lưu cũ tuân theo chính sách lưu giữ của môi trường.
 - Trạng thái tối thiểu: `RESERVED`, `SETTLED`, `RELEASED`, `UNKNOWN`. Mọi transition idempotent. Nếu request chưa được gửi, release reservation; nếu provider hoàn tất, settle theo usage; nếu timeout/mất kết nối sau khi gửi và không biết provider đã tính phí hay chưa, đánh dấu `UNKNOWN`, áp dụng policy bảo thủ và đưa vào đối soát. Không tự phát request retry để “sửa” trạng thái đó.
 - Provider usage thiếu thì ghi rõ `usage unavailable`; dùng ước lượng chỉ khi policy đã định nghĩa, luôn lưu loại nguồn (`provider-reported`/`estimated`) và không trình bày estimate như usage thực tế.
 - Subscription/plan/credit là server-owned entitlement. Response từ billing redirect, client state hoặc webhook chưa verify không cấp quyền.

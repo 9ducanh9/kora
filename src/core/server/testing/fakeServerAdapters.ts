@@ -8,7 +8,6 @@ import {
   RateLimiter,
   RateLimitReservation,
   SafeTelemetryEvent,
-  SanitizedGenerationSuccess,
   UsageLedger,
   UsageLedgerEntry,
   UsageMetrics
@@ -228,7 +227,6 @@ export class FakeUsageLedger implements UsageLedger {
     returnedModel?: string;
     unitsSettled: number;
     usage: UsageMetrics;
-    replayPayload?: SanitizedGenerationSuccess;
     nowMs: number;
   }): Promise<UsageLedgerEntry | null> {
     const entry = this.entries.get(this.key(input.accountId, input.idempotencyKey));
@@ -239,7 +237,6 @@ export class FakeUsageLedger implements UsageLedger {
     entry.returnedModel = input.returnedModel;
     entry.unitsSettled = input.unitsSettled;
     entry.usage = { ...input.usage };
-    entry.replayPayload = input.replayPayload;
     entry.updatedAtMs = input.nowMs;
     return { ...entry };
   }

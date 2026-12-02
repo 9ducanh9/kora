@@ -1,7 +1,3 @@
-import type { KoraArchitectureModel } from '../ir/types';
-import type { SemanticGenerationReview } from '../ai/semantics/requirements';
-import type { ValidationIssue } from '../validation/issues';
-
 export type KeyMode = 'byok-only' | 'local-dev';
 
 export interface GenerationPolicy {
@@ -82,18 +78,6 @@ export interface UsageMetrics {
   totalTokens?: number;
 }
 
-export interface SanitizedGenerationSuccess {
-  success: true;
-  model: KoraArchitectureModel;
-  issues: ValidationIssue[];
-  review?: SemanticGenerationReview;
-  parser: {
-    id: string;
-    name: string;
-    model: string;
-  };
-}
-
 /**
  * Persisted usage record. By policy (Step 7 §7–§8), a ledger entry MUST NEVER
  * store prompts, diagrams, BYOK API keys, or raw provider response bodies.
@@ -111,8 +95,6 @@ export interface UsageLedgerEntry {
   usage: UsageMetrics;
   createdAtMs: number;
   updatedAtMs: number;
-  /** Short-lived sanitized payload for idempotent replay (never persisted long-term with raw prompt/key). */
-  replayPayload?: SanitizedGenerationSuccess;
 }
 
 export type LedgerReserveResult =
@@ -140,7 +122,6 @@ export interface UsageLedger {
     returnedModel?: string;
     unitsSettled: number;
     usage: UsageMetrics;
-    replayPayload?: SanitizedGenerationSuccess;
     nowMs: number;
   }): Promise<UsageLedgerEntry | null>;
 
@@ -169,7 +150,6 @@ export interface SafeTelemetryEvent {
   correlationId: string;
   event:
     | 'generation.rejected'
-    | 'generation.replayed'
     | 'generation.succeeded'
     | 'generation.failed'
     | 'generation.unknown';

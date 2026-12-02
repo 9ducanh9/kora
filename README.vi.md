@@ -63,8 +63,8 @@ cp .env.example .env.local
 npm run dev
 ```
 
-Mở `http://localhost:3000`. Trong **Edit Prompt**, chọn **Quick Test** và
-**Acceptance Test (Sec 22)**, rồi bấm tạo sơ đồ mẫu không cần key.
+Mở `http://localhost:3000`. Trong **Edit Prompt**, bấm **Open sample diagram**
+để mở sơ đồ mẫu có thể chỉnh sửa, không cần API key.
 Muốn gọi AI ở local, điền `DEEPSEEK_KEY` vào `.env.local` hoặc
 nhập key trong phần cài đặt của prompt.
 

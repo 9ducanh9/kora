@@ -26,7 +26,7 @@ lock has no environment toggle.
 
 | Control | Action |
 |---|---|
-| Edit Prompt / Quick Test | Select Quick Test and Acceptance Test (Sec 22) to run the fixed offline example |
+| Edit Prompt / Open sample diagram | Open the editable example in one click, without an API key |
 | Generate Architecture | Generate from the description in local development |
 | Left drag on an icon | Move that component |
 | Drag a group header | Move the group and its descendants |

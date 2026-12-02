@@ -65,8 +65,8 @@ cp .env.example .env.local
 npm run dev
 ```
 
-Open `http://localhost:3000`. In **Edit Prompt**, choose **Quick Test** and
-**Acceptance Test (Sec 22)**, then generate the fixed example without a key.
+Open `http://localhost:3000`. In **Edit Prompt**, click **Open sample diagram**
+to load an editable example without an API key.
 For live local generation, set `DEEPSEEK_KEY` in
 `.env.local` or enter your key in the prompt settings.
 

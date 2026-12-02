@@ -64,7 +64,8 @@ export class DeepSeekArchitectureParser implements ArchitectureParser {
       });
       if (!res.ok) {
         options.onObservation?.({ requestedModel: this.modelName, httpStatus: res.status, durationMs: Date.now() - startedAt });
-        throw new ArchitectureParseError('PROVIDER_REQUEST_FAILED', `DeepSeek trả về HTTP ${res.status}.`);
+        const rejected = res.status === 401 || res.status === 403 || res.status === 429;
+        throw new ArchitectureParseError('PROVIDER_REQUEST_FAILED', `DeepSeek trả về HTTP ${res.status}.`, [], rejected ? res.status : 502);
       }
 
       let data: any;

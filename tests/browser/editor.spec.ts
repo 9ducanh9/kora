@@ -9,8 +9,7 @@ async function savedX(page: Page) {
 
 test.beforeEach(async ({ page }) => {
   await page.goto('/');
-  await page.getByRole('button', { name: 'Acceptance Test (Sec 22)', exact: true }).click();
-  await page.getByRole('button', { name: 'Generate Architecture', exact: true }).click();
+  await page.getByRole('button', { name: 'Open sample diagram', exact: true }).click();
   await expect(page.locator('.react-flow__node-aws-service')).toHaveCount(6);
   await expect(page.getByRole('button', { name: 'Close prompt overlay', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'Save', exact: true }).click();
@@ -73,7 +72,22 @@ test('production liveness, readiness, headers and provider gate stay distinct', 
   const blocked = await request.post('/api/parse-architecture', { data: { prompt: 'Must not reach a provider.' } });
   expect(blocked.status()).toBe(503);
   await page.getByRole('button', { name: 'Edit Prompt', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'DeepSeek (V3)', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Generate Architecture', exact: true })).toBeDisabled();
+});
+
+test('a rejected provider key keeps the Kora session active until Kora reports expiry', async ({ page }) => {
+  await page.route('**/api/auth/session', route => route.fulfill({ json: { authenticated: true, generationReady: true, mode: 'byok' } }));
+  let code = 'PROVIDER_REQUEST_FAILED';
+  await page.route('**/api/parse-architecture', route => route.fulfill({ status: 401, json: { success: false, code, error: code } }));
+  await page.getByRole('button', { name: 'Edit Prompt', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Sign out', exact: true })).toBeVisible();
+  const generate = page.getByRole('button', { name: 'Generate Architecture', exact: true });
+  await generate.click();
+  await expect(page.getByPlaceholder('Paste DeepSeek API key')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Sign out', exact: true })).toBeVisible();
+  code = 'SESSION_EXPIRED';
+  await generate.click();
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
 });
 
 test('SVG and PNG exports remain usable under CSP', async ({ page }) => {

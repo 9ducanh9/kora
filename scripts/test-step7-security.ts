@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { VerifiedDeepSeekArchitectureParser } from '../src/core/ai/providers/verifiedDeepseek.parser';
 import { ArchitectureParseError, ArchitectureParseResult } from '../src/core/ai/parser.interface';
 import {
   createProductionRuntimeConfig,
@@ -83,6 +84,7 @@ function makeHarness(policyOverrides: Record<string, number> = {}) {
           name: 'DeepSeek Verified',
           getModelName: () => 'deepseek-chat',
           async parse(_prompt, _ctx, options) {
+            options?.onRequestSent?.();
             providerCalls += 1;
             return parserBehavior(options?.signal);
           }
@@ -291,9 +293,53 @@ async function runAll() {
     assert.equal(firstResult.status, 200);
 
     const replay = await h.run(makeRequest({ idempotencyKey: 'idem-s06-same' }));
-    assert.equal(replay.status, 200);
-    assert.equal(replay.headers['X-Idempotent-Replay'], 'true');
+    assert.equal(replay.status, 409);
+    assert.equal(replay.body.code, 'GENERATION_ALREADY_SETTLED');
+    assert.equal(replay.body.model, undefined);
+    assert.equal(replay.body.review, undefined);
+    assert.deepEqual(firstResult.body.model, SAMPLE_MODEL);
+    assert.equal((await h.ledger.getEntry('acct-1', 'idem-s06-same'))?.unitsSettled, 1);
     assert.equal(h.getProviderCalls(), 1);
+  }
+
+  {
+    const h = makeHarness();
+    const normalReserve = h.rateLimiter.reserve.bind(h.rateLimiter);
+    h.rateLimiter.reserve = async () => { throw new Error('simulated timeout'); };
+    const denied = await h.run(makeRequest({ idempotencyKey: 'limiter-outage' }));
+    assert.equal(denied.status, 503);
+    assert.equal(denied.body.code, 'RATE_LIMITER_UNAVAILABLE');
+    assert.equal((await h.ledger.getEntry('acct-1', 'limiter-outage'))?.status, 'RELEASED');
+    assert.equal(h.getProviderCalls(), 0);
+    h.rateLimiter.reserve = normalReserve;
+    h.entitlement.setEntitlement('acct-1', { allowed: true, planId: 'test', monthlyQuotaUnits: 1 });
+    assert.equal((await h.run(makeRequest({ idempotencyKey: 'after-outage' }))).status, 200);
+  }
+
+  // Exercise the real multi-call parser with a local HTTP response stub.
+  for (const status of [401, 403, 429]) {
+    for (const afterExtraction of [false, true]) {
+      const h = makeHarness();
+      let calls = 0;
+      const transport = async () => {
+        calls++;
+        if (afterExtraction && calls === 1) {
+          const requirements = { entities: [{ id: 'cf', label: 'CloudFront', kind: 'node', provider: 'aws', role: 'other', evidence: 'CloudFront' }], flows: [], placements: [], exclusions: [], notes: [] };
+          return Response.json({ choices: [{ message: { content: JSON.stringify(requirements) } }] });
+        }
+        return new Response(null, { status });
+      };
+      const id = 'upstream-' + status + '-' + afterExtraction;
+      const result = await handleParseArchitectureRequest(makeRequest({ idempotencyKey: id, body: { prompt: 'CloudFront', apiKey: 'fixture' } }), {
+        config: h.config, adapters: h, now: h.clock.now,
+        createParser: () => new VerifiedDeepSeekArchitectureParser('fixture', 'test-model', transport)
+      });
+      assert.equal(result.status, status);
+      assert.equal(calls, afterExtraction ? 2 : 1);
+      const entry = await h.ledger.getEntry('acct-1', id);
+      assert.equal(entry?.status, afterExtraction ? 'SETTLED' : 'RELEASED');
+      assert.equal(entry?.unitsSettled, afterExtraction ? 1 : 0);
+    }
   }
 
   // S07: Provider outcomes (success, 429, timeout, client abort, unexpected error)

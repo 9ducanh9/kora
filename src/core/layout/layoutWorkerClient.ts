@@ -1,5 +1,5 @@
 import { KoraArchitectureModel } from '../ir/types';
-import { LayoutOptions, LayoutResult, computeCompoundLayoutDetailed } from './elkCompoundLayout';
+import type { LayoutOptions, LayoutResult } from './elkCompoundLayout';
 import { composeArchitecture } from './architectureComposition';
 import { measureVisuals } from './visualMetrics';
 
@@ -17,8 +17,12 @@ export function cancelActiveLayoutJobs(reason = 'Layout was superseded by a newe
 }
 
 export async function computeCompoundLayoutInWorker(model: KoraArchitectureModel, options: WorkerRequestOptions = {}): Promise<LayoutResult> {
-  if (typeof Worker === 'undefined') return computeCompoundLayoutDetailed(model, options);
   if (options.signal?.aborted) throw new DOMException('Layout was cancelled.', 'AbortError');
+  if (typeof Worker === 'undefined') {
+    const { computeCompoundLayoutDetailed } = await import('./elkCompoundLayout');
+    if (options.signal?.aborted) throw new DOMException('Layout was cancelled.', 'AbortError');
+    return computeCompoundLayoutDetailed(model, options);
+  }
   const worker = new Worker(new URL('./layout.worker.ts', import.meta.url), { type: 'module', name: 'kora-layout' });
   const id = nextJobId++;
   const serializableOptions: LayoutOptions = {

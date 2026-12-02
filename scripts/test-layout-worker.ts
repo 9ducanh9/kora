@@ -96,7 +96,19 @@ async function run() {
     errorWorker.emit('error', { message: 'worker fixture error' });
     await assert.rejects(errored, /worker fixture error/);
     assert(errorWorker.terminated, 'worker errors reject cleanly and release the worker');
-    console.log('All layout worker lifecycle checks passed.');
+    Object.defineProperty(globalThis, 'Worker', { configurable: true, writable: true, value: undefined });
+    const fallbackModel: KoraArchitectureModel = {
+      version: '1.0',
+      nodes: [{ id: 'storage', label: 'S3', kind: 'aws-service', assetId: 'aws.s3' }],
+      containers: [], connections: []
+    };
+    const fallback = await computeCompoundLayoutInWorker(fallbackModel);
+    assert(fallback.document.semantic.nodes.storage.label === 'S3', 'lazy fallback still computes layout when workers are unavailable');
+    const alreadyCancelled = new AbortController();
+    alreadyCancelled.abort();
+    await assert.rejects(computeCompoundLayoutInWorker(fallbackModel, { signal: alreadyCancelled.signal }),
+      (error: unknown) => error instanceof DOMException && error.name === 'AbortError');
+    console.log('All layout worker lifecycle and fallback checks passed.');
   } finally {
     cancelActiveLayoutJobs('Worker test cleanup.');
     Object.defineProperty(globalThis, 'Worker', { configurable: true, writable: true, value: originalWorker });
