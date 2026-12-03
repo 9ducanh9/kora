@@ -13,15 +13,12 @@ import {
   SupabaseEntitlementAdapter,
   SupabaseUsageLedgerAdapter
 } from '../src/core/server/adapters/supabasePostgresAdapter';
-import { UpstashRateLimiterAdapter } from '../src/core/server/adapters/upstashRateLimiterAdapter';
 
 const FULL_PROD_ENV: Record<string, string> = {
   NODE_ENV: 'production',
   SUPABASE_URL: 'https://example.supabase.co',
   SUPABASE_ANON_KEY: 'anon-key-test',
   SUPABASE_SERVICE_ROLE_KEY: 'service-role-test',
-  UPSTASH_REDIS_REST_URL: 'https://example.upstash.io',
-  UPSTASH_REDIS_REST_TOKEN: 'upstash-token-test',
   KORA_ALLOWED_ORIGINS: 'https://kora.aurel.id.vn'
 };
 
@@ -42,8 +39,6 @@ async function testRuntimeFactoryFailClosed() {
     'SUPABASE_URL',
     'SUPABASE_ANON_KEY',
     'SUPABASE_SERVICE_ROLE_KEY',
-    'UPSTASH_REDIS_REST_URL',
-    'UPSTASH_REDIS_REST_TOKEN',
     'KORA_ALLOWED_ORIGINS'
   ]) {
     const partialEnv = { ...FULL_PROD_ENV };
@@ -59,7 +54,8 @@ async function testRuntimeFactoryFailClosed() {
   assert.equal(fullProd.readiness.locked, false);
   assert.ok(fullProd.adapters.auth);
   assert.ok(fullProd.adapters.entitlement);
-  assert.ok(fullProd.adapters.rateLimiter);
+  assert.equal(fullProd.adapters.ledger?.enforcesRateLimits, true);
+  assert.equal(fullProd.adapters.rateLimiter, undefined);
   assert.ok(fullProd.adapters.ledger);
   assert.ok(fullProd.authAdapter);
 }
@@ -262,6 +258,7 @@ async function testSupabasePostgresAdapters() {
     unitsToReserve: 1,
     monthlyQuotaUnits: 120,
     globalDailyUnitCeiling: 5000,
+    policy: DEFAULT_PRODUCTION_GENERATION_POLICY,
     nowMs: 1_700_000_000_000
   });
   assert.equal(res.kind, 'reserved');
@@ -284,48 +281,9 @@ async function testSupabasePostgresAdapters() {
   assert.ok(recordedPayloads.length >= 3);
 }
 
-async function testUpstashRateLimiterAndEndToEndIsolation() {
-  let evalCalls = 0;
-  let nextResult: number[] = [1, 1, 1];
-  const redisBodies: string[] = [];
-
-  const upstashFetch: typeof fetch = async (_input, init) => {
-    evalCalls += 1;
-    if (init?.body) redisBodies.push(String(init.body));
-    return new Response(JSON.stringify({ result: nextResult }), { status: 200 });
-  };
-
-  const limiter = new UpstashRateLimiterAdapter({
-    restUrl: FULL_PROD_ENV.UPSTASH_REDIS_REST_URL,
-    restToken: FULL_PROD_ENV.UPSTASH_REDIS_REST_TOKEN,
-    fetcher: upstashFetch
-  });
-
-  const allowed = await limiter.reserve({
-    accountId: 'acct-1',
-    nowMs: 1_700_000_000_000,
-    policy: DEFAULT_PRODUCTION_GENERATION_POLICY
-  });
-  assert.equal(allowed.allowed, true);
-  if (allowed.allowed) {
-    await allowed.release();
-    await allowed.release(); // idempotent release
-  }
-  assert.equal(evalCalls, 2);
-
-  nextResult = [0, 1, 1];
-  assert.deepEqual(
-    await limiter.reserve({ accountId: 'acct-1', nowMs: 1, policy: DEFAULT_PRODUCTION_GENERATION_POLICY }),
-    { allowed: false, reason: 'concurrency', retryAfterSeconds: 1 }
-  );
-
-  nextResult = [0, 2, 17];
-  assert.deepEqual(
-    await limiter.reserve({ accountId: 'acct-1', nowMs: 1, policy: DEFAULT_PRODUCTION_GENERATION_POLICY }),
-    { allowed: false, reason: 'rate', retryAfterSeconds: 17 }
-  );
-
-  // Full production runtime wired with mock fetch -> ensure BYOK key & prompt NEVER touch Supabase/Upstash
+async function testPostgresAdmissionAndEndToEndIsolation() {
+  let admission: 'reserved' | 'rate' | 'concurrency' | 'unavailable' = 'reserved';
+  let providerCalls = 0;
   const secretKey = 'sk-byok-adapter-isolation-9999';
   const secretPrompt = 'Internal confidential architecture prompt';
   const networkPayloads: string[] = [];
@@ -340,6 +298,15 @@ async function testUpstashRateLimiterAndEndToEndIsolation() {
       return new Response(JSON.stringify([{ plan_id: 'free-byok', status: 'active', monthly_quota_units: 200 }]), { status: 200 });
     }
     if (url.endsWith('/rest/v1/rpc/kora_reserve_generation')) {
+      const payload = JSON.parse(String(init?.body));
+      assert.equal(payload.p_max_requests, 5);
+      assert.equal(payload.p_max_concurrent, 1);
+      assert.equal(payload.p_window_seconds, 60);
+      assert.equal(payload.p_active_seconds, 70);
+      if (admission === 'unavailable') return new Response(null, { status: 503 });
+      if (admission !== 'reserved') {
+        return new Response(JSON.stringify({ kind: 'denied', reason: admission, retry_after_seconds: 17 }));
+      }
       return new Response(
         JSON.stringify({
           kind: 'reserved',
@@ -382,14 +349,11 @@ async function testUpstashRateLimiterAndEndToEndIsolation() {
         { status: 200 }
       );
     }
-    if (url.startsWith(FULL_PROD_ENV.UPSTASH_REDIS_REST_URL)) {
-      return new Response(JSON.stringify({ result: [1, 1, 1] }), { status: 200 });
-    }
     return new Response(null, { status: 404 });
   };
 
   const runtime = resolveGenerationRuntime(FULL_PROD_ENV, combinedFetch);
-  const result = await handleParseArchitectureRequest(
+  const run = () => handleParseArchitectureRequest(
     new Request('https://kora.aurel.id.vn/api/parse-architecture', {
       method: 'POST',
       headers: {
@@ -404,6 +368,7 @@ async function testUpstashRateLimiterAndEndToEndIsolation() {
       config: runtime.config,
       adapters: runtime.adapters,
       createParser: ({ apiKey }) => {
+        providerCalls += 1;
         assert.equal(apiKey, secretKey);
         return {
           id: 'deepseek-verified',
@@ -430,10 +395,29 @@ async function testUpstashRateLimiterAndEndToEndIsolation() {
     }
   );
 
-  assert.equal(result.status, 200);
-  const joinedPayloads = networkPayloads.join('\n') + redisBodies.join('\n');
-  assert.ok(!joinedPayloads.includes(secretKey), 'BYOK key must never be sent to Supabase or Upstash');
-  assert.ok(!joinedPayloads.includes(secretPrompt), 'Prompt must never be sent to Supabase or Upstash');
+  for (const [reason, code] of [
+    ['rate', 'RATE_LIMIT_EXCEEDED'],
+    ['concurrency', 'CONCURRENT_GENERATION_LIMIT']
+  ] as const) {
+    admission = reason;
+    const denied = await run();
+    assert.equal(denied.status, 429);
+    assert.equal(denied.body.code, code);
+    assert.equal(denied.headers['Retry-After'], '17');
+  }
+
+  admission = 'unavailable';
+  const unavailable = await run();
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.body.code, 'GENERATION_LEDGER_UNAVAILABLE');
+  assert.equal(providerCalls, 0);
+
+  admission = 'reserved';
+  assert.equal((await run()).status, 200);
+  assert.equal(providerCalls, 1);
+  const joinedPayloads = networkPayloads.join('\n');
+  assert.ok(!joinedPayloads.includes(secretKey), 'BYOK key must never be sent to Supabase');
+  assert.ok(!joinedPayloads.includes(secretPrompt), 'Prompt must never be sent to Supabase');
   assert.ok(!joinedPayloads.includes('Private topology marker'));
   assert.ok(!joinedPayloads.includes('Private review marker'));
 }
@@ -442,8 +426,8 @@ async function main() {
   await testRuntimeFactoryFailClosed();
   await testSupabaseAuthAdapter();
   await testSupabasePostgresAdapters();
-  await testUpstashRateLimiterAndEndToEndIsolation();
-  console.log('Step 7 Supabase & Upstash adapter contract tests passed.');
+  await testPostgresAdmissionAndEndToEndIsolation();
+  console.log('Step 7 Supabase adapter contract tests passed.');
 }
 
 main().catch(error => {

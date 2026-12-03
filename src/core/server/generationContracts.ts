@@ -100,10 +100,12 @@ export interface UsageLedgerEntry {
 export type LedgerReserveResult =
   | { kind: 'reserved'; entry: UsageLedgerEntry }
   | { kind: 'idempotent-replay'; entry: UsageLedgerEntry }
-  | { kind: 'denied'; reason: 'quota_exhausted' | 'global_hard_stop' };
+  | { kind: 'denied'; reason: 'quota_exhausted' | 'global_hard_stop' }
+  | { kind: 'denied'; reason: 'rate' | 'concurrency'; retryAfterSeconds: number };
 
 export interface UsageLedger {
   readonly name: string;
+  readonly enforcesRateLimits?: true;
   reserveAtomic(input: {
     accountId: string;
     idempotencyKey: string;
@@ -113,6 +115,7 @@ export interface UsageLedger {
     unitsToReserve: number;
     monthlyQuotaUnits: number;
     globalDailyUnitCeiling: number;
+    policy: Readonly<GenerationPolicy>;
     nowMs: number;
   }): Promise<LedgerReserveResult>;
 

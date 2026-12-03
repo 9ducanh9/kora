@@ -106,7 +106,7 @@ interface SharedRateBucket {
   active: number;
 }
 
-/** Simulates an atomic shared store (like Upstash Redis) accessed by multiple serverless instances. */
+/** Simulates an atomic shared store accessed by multiple serverless instances. */
 export class FakeSharedRateLimiter implements RateLimiter {
   readonly name = 'fake-shared-rate-limiter';
   private buckets = new Map<string, SharedRateBucket>();

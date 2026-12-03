@@ -36,6 +36,29 @@ jobs:
             psql -X -v ON_ERROR_STOP=1 -f "$migration"
           done
           psql -X -v ON_ERROR_STOP=1 -f supabase/tests/generation_ledger.sql
+      - name: Verify concurrent PostgreSQL admissions
+        run: |
+          account=5977c112-2cde-4600-98fd-64aea7844103
+          psql -X -v ON_ERROR_STOP=1 -c "insert into auth.users(id) values ('$account')"
+          admit() {
+            psql -X -qAt -v ON_ERROR_STOP=1 <<SQL
+          begin;
+          set local role service_role;
+          select coalesce(result->>'reason', result->>'kind')
+            from public.kora_reserve_generation('$account', '$1', '$1', 'deepseek', 'model', 1, 5, 1000, 5, 60, 1, 70) as r(result);
+          select pg_sleep(0.25);
+          commit;
+          SQL
+          }
+          results=$(mktemp -d)
+          admit concurrent-first > "$results/first" &
+          first=$!
+          admit concurrent-second > "$results/second" &
+          second=$!
+          wait "$first"
+          wait "$second"
+          actual=$(cat "$results/first" "$results/second" | grep -v '^$' | sort)
+          test "$actual" = "$(printf 'concurrency\nreserved')"
 
   verify:
     runs-on: ubuntu-latest

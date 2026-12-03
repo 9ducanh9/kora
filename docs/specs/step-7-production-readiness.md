@@ -1,7 +1,7 @@
 # Kora — Step 7: Public launch, identity, billing và kiểm soát chi phí
 
 Ngày soạn: 2026-10-18 (cập nhật kiến trúc: 2026-11-26)  
-Trạng thái: Đã triển khai Milestone 1–3 + adapters Supabase Auth/Postgres & Upstash Redis (kèm SQL migration, auth routes, client `Idempotency-Key` và offline contract/security tests). Production vẫn fail-closed (`503`) cho tới khi cấu hình env thật trên Vercel.  
+Trạng thái: Đã triển khai Milestone 1–3 + adapters Supabase Auth/Postgres (kèm SQL migration, auth routes, client `Idempotency-Key` và offline contract/security tests). Production vẫn fail-closed (`503`) cho tới khi cấu hình env thật trên Vercel.
 Thư mục dự án: `D:\Project\Kora`  
 Tài liệu liên quan: [Kora V1](../../kora_initial_spec.md); [Step 5 — AI parser evaluation](./step-5-ai-parser-evaluation.md); [Step 6 — V1 user experience](./step-6-v1-user-experience.md).
 
@@ -104,6 +104,7 @@ Các giá trị numeric cuối cùng phải được owner phê duyệt trong c�
 - Ledger ghi `accountId`, request/idempotency ID, provider, requested/returned model, thời điểm, trạng thái reservation/settlement, token usage nếu provider trả về, đơn vị quota đã tính và correlation ID. Không ghi prompt, diagram, API key hoặc raw provider body.
 - Kết quả sơ đồ chỉ nằm trong phản hồi đầu tiên. Gửi lại cùng key đã quyết toán trả HTTP 409 với mã `GENERATION_ALREADY_SETTLED`. Hệ thống giữ nguyên quota và số lần gọi AI.
 - Khi nâng cấp từ migration 20261126, tạm dừng generation, chờ các request đang chạy kết thúc, áp dụng migration 20261202 rồi triển khai adapter tương ứng trước khi mở lại. Migration loại bỏ cột `replay_payload` cùng dữ liệu trong cột ở database đang chạy. Bản sao lưu cũ tuân theo chính sách lưu giữ của môi trường.
+- Áp migration `20261203_postgres_generation_limits.sql` khi generation đang dừng, trước khi deploy adapter mới. Cấu hình Production gồm `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` và `KORA_ALLOWED_ORIGINS`.
 - Trạng thái tối thiểu: `RESERVED`, `SETTLED`, `RELEASED`, `UNKNOWN`. Mọi transition idempotent. Nếu request chưa được gửi, release reservation; nếu provider hoàn tất, settle theo usage; nếu timeout/mất kết nối sau khi gửi và không biết provider đã tính phí hay chưa, đánh dấu `UNKNOWN`, áp dụng policy bảo thủ và đưa vào đối soát. Không tự phát request retry để “sửa” trạng thái đó.
 - Provider usage thiếu thì ghi rõ `usage unavailable`; dùng ước lượng chỉ khi policy đã định nghĩa, luôn lưu loại nguồn (`provider-reported`/`estimated`) và không trình bày estimate như usage thực tế.
 - Subscription/plan/credit là server-owned entitlement. Response từ billing redirect, client state hoặc webhook chưa verify không cấp quyền.
@@ -163,12 +164,12 @@ Các quyết định cho đợt public launch đầu tiên:
 
 1. **Hosting/runtime & secrets:** Vercel (`kora.aurel.id.vn`), secrets quản lý qua Vercel Environment Variables (tách biệt Preview / Production).
 2. **Identity provider:** **Supabase Auth** (Google/GitHub OAuth + Email; session cookie HttpOnly/Secure/SameSite=Lax, server verify trên mỗi request).
-3. **Persistent store & shared rate limits:** **Supabase Postgres** (account, entitlement, usage ledger, idempotency, webhook inbox) + **Upstash Redis** (distributed rate limit & concurrency limit atomic giữa các serverless instances).
+3. **Persistent store & shared rate limits:** **Supabase Postgres** lưu entitlement, usage ledger và idempotency. RPC giữ quota kiểm tra cả giới hạn theo phút và số lượt đang chạy trong cùng transaction.
 4. **API key mode:** **BYOK-only** cho public launch — người dùng tự nhập DeepSeek API key; key chỉ gửi qua TLS trong request, tuyệt đối không lưu vào Postgres/Redis/localStorage/log/error và không fallback âm thầm sang server key trên production. Mọi request BYOK vẫn đi qua Auth, Origin/CSRF, Entitlement, Rate/Concurrency limit, Idempotency và Usage Ledger (chỉ ghi metadata).
 5. **Billing:** Chưa bật paid plan ở đợt đầu (dùng interface `BillingProvider` chờ Milestone 4 nếu mở rộng sau).
 6. **Numeric limits mặc định (có thể override qua config production):** `maxRequestBytes = 64 KiB`, `maxPromptLength = 20.000`, `maxScopeLength = 120`, `maxRequestsPerMinute = 5`, `maxConcurrentGenerations = 1`, `monthlyIncludedUnits = 200` (BYOK abuse quota), `globalDailyUnitCeiling = 5000`, `providerTimeoutMs = 90_000`, `routeDeadlineMs = 55_000`.
 
-Mặc định an toàn đến khi adapter Supabase + Upstash thật được cấu hình và nghiệm thu: public deployment giữ fail-closed (`503`); không lưu prompt/diagram/API key trên server; không chạy live provider trong test tự động.
+Mặc định an toàn đến khi adapter Supabase thật được cấu hình và nghiệm thu: public deployment giữ fail-closed (`503`); không lưu prompt/diagram/API key trên server; không chạy live provider trong test tự động.
 
 ## 13. Điều kiện hoàn tất
 

@@ -2,6 +2,7 @@ import {
   DEFAULT_PRODUCTION_GENERATION_POLICY,
   EntitlementResult,
   EntitlementService,
+  GenerationPolicy,
   LedgerReserveResult,
   LedgerStatus,
   UsageLedger,
@@ -141,6 +142,7 @@ export class SupabaseEntitlementAdapter implements EntitlementService {
 
 export class SupabaseUsageLedgerAdapter implements UsageLedger {
   readonly name = 'supabase-postgres-ledger';
+  readonly enforcesRateLimits = true;
   private readonly baseUrl: string;
   private readonly serviceRoleKey: string;
   private readonly fetcher: typeof fetch;
@@ -182,12 +184,14 @@ export class SupabaseUsageLedgerAdapter implements UsageLedger {
     unitsToReserve: number;
     monthlyQuotaUnits: number;
     globalDailyUnitCeiling: number;
+    policy: Readonly<GenerationPolicy>;
     nowMs: number;
   }): Promise<LedgerReserveResult> {
     const result = await this.rpc<
       | { kind: 'reserved'; entry: RawLedgerRow }
       | { kind: 'idempotent-replay'; entry: RawLedgerRow }
       | { kind: 'denied'; reason: 'quota_exhausted' | 'global_hard_stop' }
+      | { kind: 'denied'; reason: 'rate' | 'concurrency'; retry_after_seconds: number }
     >('kora_reserve_generation', {
       p_account_id: input.accountId,
       p_idempotency_key: input.idempotencyKey,
@@ -196,10 +200,18 @@ export class SupabaseUsageLedgerAdapter implements UsageLedger {
       p_requested_model: input.requestedModel,
       p_units_to_reserve: input.unitsToReserve,
       p_monthly_quota_units: input.monthlyQuotaUnits,
-      p_global_daily_ceiling: input.globalDailyUnitCeiling
+      p_global_daily_ceiling: input.globalDailyUnitCeiling,
+      p_max_requests: input.policy.maxRequestsPerMinute,
+      p_window_seconds: Math.ceil(input.policy.windowMs / 1000),
+      p_max_concurrent: input.policy.maxConcurrentGenerations,
+      // Allow the route to finish recording its result before an abandoned slot expires.
+      p_active_seconds: Math.ceil((input.policy.routeDeadlineMs + 15_000) / 1000)
     });
 
     if (result.kind === 'denied') {
+      if ('retry_after_seconds' in result) {
+        return { kind: 'denied', reason: result.reason, retryAfterSeconds: result.retry_after_seconds };
+      }
       return result;
     }
     return {

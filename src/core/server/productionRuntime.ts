@@ -3,7 +3,6 @@ import {
   SupabaseEntitlementAdapter,
   SupabaseUsageLedgerAdapter
 } from './adapters/supabasePostgresAdapter';
-import { UpstashRateLimiterAdapter } from './adapters/upstashRateLimiterAdapter';
 import {
   createLocalDevRuntimeConfig,
   createProductionRuntimeConfig,
@@ -30,7 +29,7 @@ const localDevRateLimiter: RateLimiter = {
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
   const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  if (!Number.isFinite(parsed) || parsed < 1 || parsed > 2_147_483_647) return fallback;
   return Math.floor(parsed);
 }
 
@@ -60,8 +59,7 @@ export interface ResolvedGenerationRuntime {
 
 /**
  * Resolves runtime configuration and server adapters from environment variables.
- * Fails closed in production unless every mandatory Supabase + Upstash + Origin
- * setting is present.
+ * Fails closed in production unless the Supabase and origin settings are present.
  */
 export function resolveGenerationRuntime(
   env: Record<string, string | undefined> = process.env,
@@ -82,8 +80,6 @@ export function resolveGenerationRuntime(
   const supabaseUrl = env.SUPABASE_URL?.trim();
   const supabaseAnonKey = env.SUPABASE_ANON_KEY?.trim();
   const supabaseServiceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  const upstashUrl = env.UPSTASH_REDIS_REST_URL?.trim();
-  const upstashToken = env.UPSTASH_REDIS_REST_TOKEN?.trim();
   const allowedOrigins = parseAllowedOrigins(env.KORA_ALLOWED_ORIGINS);
   const policy = readProductionPolicy(env);
 
@@ -114,18 +110,9 @@ export function resolveGenerationRuntime(
       })
     : undefined;
 
-  const rateLimiterAdapter = upstashUrl && upstashToken
-    ? new UpstashRateLimiterAdapter({
-        restUrl: upstashUrl,
-        restToken: upstashToken,
-        fetcher
-      })
-    : undefined;
-
   const candidateAdapters: ProductionAdapterBindings = {
     ...(authAdapter ? { auth: authAdapter } : {}),
     ...(entitlementAdapter ? { entitlement: entitlementAdapter } : {}),
-    ...(rateLimiterAdapter ? { rateLimiter: rateLimiterAdapter } : {}),
     ...(ledgerAdapter ? { ledger: ledgerAdapter } : {})
   };
 

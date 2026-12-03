@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { ArchitectureContext, ArchitectureParseError, ArchitectureParseResult, ArchitectureParser, ParserRequestOptions } from '../ai/parser.interface';
 import { readBoundedJsonBody } from './boundedJsonBody';
 import { evaluatePublicLaunchReadiness, GenerationRuntimeConfig, ProductionAdapterBindings } from './generationConfig';
-import { RateLimitReservation, SafeTelemetryEvent, UsageMetrics } from './generationContracts';
+import { LedgerReserveResult, RateLimitReservation, SafeTelemetryEvent, UsageMetrics } from './generationContracts';
 import { verifyRequestOrigin } from './originGuard';
 
 const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
@@ -108,6 +108,15 @@ export async function handleParseArchitectureRequest(
       body: { success: false, code, error, ...extraBody }
     };
   };
+
+  const rejectRateLimit = (reason: 'rate' | 'concurrency', retryAfterSeconds: number) => reject(
+    429,
+    reason === 'concurrency' ? 'CONCURRENT_GENERATION_LIMIT' : 'RATE_LIMIT_EXCEEDED',
+    reason === 'concurrency'
+      ? 'Another generation is already running for this account.'
+      : 'Rate limit exceeded. Please wait before trying again.',
+    { 'Retry-After': String(Math.max(1, retryAfterSeconds)) }
+  );
 
   // 1. Fail-closed production gate
   const readiness = evaluatePublicLaunchReadiness(deps.config, deps.adapters);
@@ -236,17 +245,23 @@ export async function handleParseArchitectureRequest(
   // 8. Atomic usage ledger reservation + idempotency + global spend hard-stop
   const ledger = deps.adapters.ledger;
   if (ledger) {
-    const ledgerResult = await ledger.reserveAtomic({
-      accountId,
-      idempotencyKey,
-      correlationId,
-      provider: 'deepseek',
-      requestedModel: 'deepseek-chat',
-      unitsToReserve: 1,
-      monthlyQuotaUnits,
-      globalDailyUnitCeiling: deps.config.policy.globalDailyUnitCeiling,
-      nowMs: now()
-    });
+    let ledgerResult: LedgerReserveResult;
+    try {
+      ledgerResult = await ledger.reserveAtomic({
+        accountId,
+        idempotencyKey,
+        correlationId,
+        provider: 'deepseek',
+        requestedModel: 'deepseek-chat',
+        unitsToReserve: 1,
+        monthlyQuotaUnits,
+        globalDailyUnitCeiling: deps.config.policy.globalDailyUnitCeiling,
+        policy: deps.config.policy,
+        nowMs: now()
+      });
+    } catch {
+      return reject(503, 'GENERATION_LEDGER_UNAVAILABLE', 'Generation is temporarily unavailable. Please try again later.');
+    }
 
     if (ledgerResult.kind === 'idempotent-replay') {
       const existing = ledgerResult.entry;
@@ -276,6 +291,9 @@ export async function handleParseArchitectureRequest(
     }
 
     if (ledgerResult.kind === 'denied') {
+      if ('retryAfterSeconds' in ledgerResult) {
+        return rejectRateLimit(ledgerResult.reason, ledgerResult.retryAfterSeconds);
+      }
       if (ledgerResult.reason === 'global_hard_stop') {
         return reject(
           503,
@@ -291,7 +309,7 @@ export async function handleParseArchitectureRequest(
     }
   }
 
-  // 9. Distributed rate & concurrency limit
+  // 9. Standalone rate limiter for runtimes without the combined PostgreSQL reservation
   const ledgerKey = { accountId, idempotencyKey };
   const releaseUnusedQuota = () => ledger?.release({ ...ledgerKey, nowMs: now() });
   let rateReservation: RateLimitReservation | undefined;
@@ -304,14 +322,7 @@ export async function handleParseArchitectureRequest(
 
   if (rateReservation && !rateReservation.allowed) {
     await releaseUnusedQuota();
-    return reject(
-      429,
-      rateReservation.reason === 'concurrency' ? 'CONCURRENT_GENERATION_LIMIT' : 'RATE_LIMIT_EXCEEDED',
-      rateReservation.reason === 'concurrency'
-        ? 'Another generation is already running for this account.'
-        : 'Rate limit exceeded. Please wait before trying again.',
-      { 'Retry-After': String(Math.max(1, rateReservation.retryAfterSeconds)) }
-    );
+    return rejectRateLimit(rateReservation.reason, rateReservation.retryAfterSeconds);
   }
 
   // 10. Bounded provider execution (never logs API key, prompt, or raw provider body)

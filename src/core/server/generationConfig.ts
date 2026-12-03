@@ -54,7 +54,7 @@ export function evaluatePublicLaunchReadiness(
   const missing: string[] = [];
   if (!adapters.auth) missing.push('auth');
   if (!adapters.entitlement) missing.push('entitlement');
-  if (!adapters.rateLimiter) missing.push('rateLimiter');
+  if (!adapters.rateLimiter && !adapters.ledger?.enforcesRateLimits) missing.push('rateLimiter');
   if (!adapters.ledger) missing.push('ledger');
   if (config.requireOriginCheck && config.allowedOrigins.length === 0) {
     missing.push('allowedOrigins');
